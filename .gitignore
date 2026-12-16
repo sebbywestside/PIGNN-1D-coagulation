@@ -1,0 +1,17 @@
+# Ahmet Sen's repo, cloned for its simulation data -- not ours to version.
+# Get it with:
+#   git clone https://github.com/ahmetsenemse/PIGNN-1D-Blood-Flow-Simulation \
+#       03_sen_3artery_torch_port/sen_pignn
+03_sen_3artery_torch_port/sen_pignn/
+
+# training outputs
+*.pt
+*.npy
+
+__pycache__/
+.ipynb_checkpoints/
+.DS_Store
+
+# write-ups stay out until the project is finished
+README.md
+notes_*.md
