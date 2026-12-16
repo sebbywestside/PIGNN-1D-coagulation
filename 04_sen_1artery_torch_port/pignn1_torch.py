@@ -8,6 +8,15 @@
 # channels instead of 32, and 30k epochs at lr 2e-3 dropping to 5e-4 at 15k.
 #
 # Velocity is measured at BOTH ends here, so only the area is really predicted.
+#
+# Two time schemes, chosen with setup(..., scheme=...):
+#   "central"    Sen's own, (y[k+1] - y[k-1]) / 2dt. Skips level k, so a value
+#                alternating between neighbouring steps has zero time
+#                derivative and costs the loss nothing. This is what produces
+#                the fine jitter in the predicted area, in his output too.
+#   "trapezoid"  residual between neighbouring levels instead, with the spatial
+#                terms averaged over the step (Crank-Nicolson). A zig-zag now
+#                costs the loss something. Default.
 
 import math
 import time
@@ -142,12 +151,21 @@ def split_output(out, Nt):
 
 # ---------------------------------------------------------------- physics
 
-def d_dt(y, Ls, Us, dt):
-    # central difference in time; wraps round at the ends (periodic cycle)
+def d_dt_central(y, Ls, Us, dt):
+    # Sen's scheme: central difference over k-1, k+1; wraps round at the ends
     h = dt * 2 / (Ls / Us)
     first = (y[:, 1:2] - y[:, -2:-1]) / h
     middle = (y[:, 2:] - y[:, :-2]) / h
     return torch.cat([first, middle, first], dim=1)
+
+
+def step_residual(y, f, Ls, Us, dt):
+    # (y[k+1] - y[k])/dt - (f[k] + f[k+1])/2, cyclic in k, so every pair of
+    # neighbouring time levels is constrained
+    h = dt / (Ls / Us)
+    y_next = torch.roll(y, -1, dims=1)
+    f_next = torch.roll(f, -1, dims=1)
+    return (y_next - y) / h - 0.5 * (f + f_next)
 
 
 def d_dx(y, Ls, dx):
@@ -158,18 +176,27 @@ def d_dx(y, Ls, dx):
     return torch.cat([start, middle, end], dim=0)
 
 
-def vessel_residuals(A, u, p, dt):
+def vessel_residuals(A, u, p, dt, scheme="trapezoid"):
     # non-dimensional mass and momentum residuals
     P = (p_ext + p["beta"] * (torch.sqrt(A * p["As"]) - torch.sqrt(p["A0"]))) / p["ps"]
 
-    A_t = d_dt(A, p["Ls"], p["Us"], dt)
-    u_t = d_dt(u, p["Ls"], p["Us"], dt)
     A_x = d_dx(A, p["Ls"], p["dx"])
     P_x = d_dx(P, p["Ls"], p["dx"])
     u_x = d_dx(u, p["Ls"], p["dx"])
 
-    mass = A_t + A * u_x + u * A_x
-    momentum = u_t + 1.33 * u * u_x + P_x - (Kr / p["Us"] / p["Ls"]) * u / A
+    # A_t = f_A and u_t = f_u
+    f_A = -(A * u_x + u * A_x)
+    f_u = -(1.33 * u * u_x + P_x - (Kr / p["Us"] / p["Ls"]) * u / A)
+
+    if scheme == "central":
+        mass = d_dt_central(A, p["Ls"], p["Us"], dt) - f_A
+        momentum = d_dt_central(u, p["Ls"], p["Us"], dt) - f_u
+    elif scheme == "trapezoid":
+        mass = step_residual(A, f_A, p["Ls"], p["Us"], dt)
+        momentum = step_residual(u, f_u, p["Ls"], p["Us"], dt)
+    else:
+        raise ValueError(f"unknown scheme {scheme!r}")
+
     return (mass**2).mean() + (momentum**2).mean(), P
 
 
@@ -179,7 +206,7 @@ def r2(true, pred):
 
 # ---------------------------------------------------------------- set-up
 
-def setup(snaps_dir):
+def setup(snaps_dir, scheme="trapezoid"):
     p = vessel_props(*vessel)
 
     u_in, A_in, t = load_wave(f"{snaps_dir}/sim_1_1.his", outlet=False)
@@ -209,7 +236,7 @@ def setup(snaps_dir):
     L, adj = build_adjacency()
 
     return {
-        "props": p, "dt": dt, "Nt": Nt, "t": t,
+        "props": p, "dt": dt, "Nt": Nt, "t": t, "scheme": scheme,
         "u_in": u_in, "A_in": A_in, "u_out": u_out, "A_out": A_out,
         "x": torch.tensor(x), "L": L, "adj": adj,
         "meas": meas, "test_u": test_u, "test_A": test_A,
@@ -222,7 +249,7 @@ def loss_fn(out, S):
     u, A = split_output(out, S["Nt"])
     p = S["props"]
 
-    phys, _ = vessel_residuals(A, u, p, S["dt"])
+    phys, _ = vessel_residuals(A, u, p, S["dt"], S["scheme"])
 
     meas = ((u[0] - S["meas"][0])**2).mean()
     meas = meas + ((u[-1] - S["meas"][nodes - 1])**2).mean()
