@@ -46,6 +46,20 @@ vessel = (0.06, -0.0033667, 0.018206)
 
 # ---------------------------------------------------------------- data
 
+def load_history(path, point):
+    """One history point from a .his file. Point 1 is the inlet, 4 the outlet;
+    2 (x = 0.030, mid-vessel) and 3 (x = 0.040) are interior and unused by Sen,
+    so they serve as held-out validation."""
+    data = np.loadtxt(path)
+    data = data[data[:, 6] == point]
+    data = data[(data[:, 0] >= t_start) & (data[:, 0] <= t_end)][::2]
+    return data[:, 3], data[:, 5]          # u, A
+
+
+# x of each history point, read from the .his header
+HISTORY_X = {1: 0.0, 2: 0.030, 3: 0.040, 4: 0.060}
+
+
 def load_wave(path, outlet):
     # .his columns: t, P, Pe, U, Q, A, point
     # point 1 is the vessel inlet, the highest point number is the outlet
@@ -235,11 +249,22 @@ def setup(snaps_dir, scheme="trapezoid"):
 
     L, adj = build_adjacency()
 
+    # all four history points, for validation. Point 3 lands exactly on node 6;
+    # point 2 falls midway between nodes 4 and 5, so it is interpolated.
+    interior = {}
+    for pt, xh in HISTORY_X.items():
+        u_h, A_h = load_history(f"{snaps_dir}/sim_1_1.his", pt)
+        k = int(np.floor(xh / p["dx"] + 1e-9))
+        k = min(k, nodes - 2)
+        frac = (xh - p["x"][k]) / p["dx"]
+        interior[pt] = {"x": xh, "node": k, "frac": frac, "u": u_h, "A": A_h}
+
     return {
         "props": p, "dt": dt, "Nt": Nt, "t": t, "scheme": scheme,
         "u_in": u_in, "A_in": A_in, "u_out": u_out, "A_out": A_out,
         "x": torch.tensor(x), "L": L, "adj": adj,
         "meas": meas, "test_u": test_u, "test_A": test_A,
+        "interior": interior,
     }
 
 
@@ -267,6 +292,21 @@ def metrics(model, S):
     r2_A = (r2(S["test_A"][0], A[0]) + r2(S["test_A"][1], A[-1])) / 2
     r2_u = (r2(S["test_u"][0], u[0]) + r2(S["test_u"][1], u[-1])) / 2
     return r2_A.item(), r2_u.item()
+
+
+@torch.no_grad()
+def history_metrics(model, S):
+    """R2 at each history point, in physical units. Points 2 and 3 are interior
+    and held out; velocity at 1 and 4 is what the loss is trained on."""
+    u, A = predict(model, S)
+    rows = {}
+    for pt, h in S["interior"].items():
+        k, frac = h["node"], h["frac"]
+        pick = lambda Y: (1 - frac) * Y[k] + frac * Y[k + 1]
+        rows[pt] = {"x": h["x"],
+                    "u": r2(torch.tensor(h["u"]), torch.tensor(pick(u))).item(),
+                    "A": r2(torch.tensor(h["A"]), torch.tensor(pick(A))).item()}
+    return rows
 
 
 def train(S, epochs=30_000, lr=2e-3, lr_drop_at=15_000, lr_drop=5e-4, seed=0, log_every=2500):
